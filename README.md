@@ -147,7 +147,7 @@ clouds:
 
 ```yaml
 policy:
-  on_movie_exists: skip         # skip | replace
+  on_movie_exists: skip         # skip | replace, 按电影版本判断,允许新增不同画质
   on_tv_incomplete: diff_only   # 只补缺集
   ask_when_ambiguous: true      # TMDB 多结果时暂停确认
   write_metadata: true          # 写 NFO + 封面 + 每集缩略图
@@ -169,6 +169,20 @@ pansou:
 ```
 
 ---
+
+## 电影多版本
+
+同一电影的不同画质保存在同一电影目录,例如:
+
+```text
+蜘蛛侠：崭新之日 (2026)/
+  蜘蛛侠：崭新之日 (2026) - 2160p WEB-DL DDP5.1 Atmos DV HDR H.265.mkv
+  蜘蛛侠：崭新之日 (2026) - 1080p WEB-DL DDP5.1 H.264.mkv
+```
+
+仅源文件明确带 `part1/CD1/disc1/disk1` 等分段标记时保留对应 part 号。可识别的剪辑版、IMAX 等标签也会保留。`on_movie_exists: skip` 只跳过已有版本,允许补充其他画质;`replace` 只替换匹配版本。
+
+电影 dry-run 和执行结果的 `planned` 会返回源文件、目标文件、`action=add/replace/skip` 和跳过原因。多个文件生成同一版本名时返回 `movie_target_conflict`,不会用虚假的 part 号区分。库里已有视频而新文件无版本信息时返回 `movie_version_unresolved`,需先核实版本。
 
 ## 使用
 

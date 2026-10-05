@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import unittest
 from types import SimpleNamespace
 from typing import Iterable
@@ -11,11 +13,16 @@ from panbox.library import Layout
 from panbox.pipeline import (
     _ensure_staging_season_match,
     _finalize_tv,
+    _finalize_movie,
+    _movie_plan,
+    _cleanup_empty,
     _apply_rename_rules,
     _collect_existing_staging_items_by_name,
     _pick_query,
     _plan_tv_targets,
     scrape_folder,
+    ingest,
+    ingest_folder,
     _tmdb_says_variety,
     _tv_library_root,
     normalize_rename_plan,
@@ -82,7 +89,13 @@ class FakeCloud:
                     )
 
     def move(self, fids: Iterable[str], to_pdir_fid: str) -> None:
-        self.moved.append((tuple(fids), to_pdir_fid))
+        moving = tuple(fids)
+        self.moved.append((moving, to_pdir_fid))
+        files = [f for children in self.children.values() for f in children if f.fid in moving]
+        self.delete(moving)
+        self.children.setdefault(to_pdir_fid, []).extend(
+            replace(f, parent_fid=to_pdir_fid) for f in files
+        )
 
     def delete(self, fids: Iterable[str]) -> None:
         doomed = set(fids)
@@ -110,6 +123,9 @@ class FakeTMDB:
         self.api_key = api_key
         self.language = language
 
+    def movie_details(self, tmdb_id: int) -> dict:
+        return {"id": tmdb_id, "title": "Movie", "release_date": "2026-01-01"}
+
     def tv_details(self, tmdb_id: int) -> dict:
         return {
             "id": tmdb_id,
@@ -135,6 +151,231 @@ class FakeTMDB:
 
 
 class PipelineTest(unittest.TestCase):
+    def test_staging_cleanup_keeps_subtitles_and_unrelated_folders(self):
+        cloud = FakeCloud()
+        staging = cloud.mkdir_p("/staging")
+        subtitle_dir = cloud.mkdir_p("/staging/subtitles")
+        empty_dir = cloud.mkdir_p("/staging/empty")
+        unrelated_dir = cloud.mkdir_p("/staging/unrelated")
+        cloud.children[subtitle_dir] = [RemoteFile("sub", "Movie.srt", False)]
+        cloud.list_dir_recursive = lambda fid: cloud.list_dir(fid)
+        _cleanup_empty(cloud, staging, {subtitle_dir, empty_dir})
+        self.assertEqual({f.fid for f in cloud.children[staging]}, {subtitle_dir, unrelated_dir})
+
+    def test_staging_cleanup_without_transfer_ids_does_not_scan_everything(self):
+        cloud = FakeCloud()
+        staging = cloud.mkdir_p("/staging")
+        empty_dir = cloud.mkdir_p("/staging/unrelated")
+        _cleanup_empty(cloud, staging, set())
+        self.assertEqual([f.fid for f in cloud.children[staging]], [empty_dir])
+
+    def movie_setup(self, names: list[str]):
+        cfg = Config(tmdb=TMDBConfig(api_key="test"))
+        cfg.policy.write_metadata = False
+        cloud = FakeCloud()
+        folder = cloud.mkdir_p("/staging")
+        videos = [RemoteFile(fid=f"v{i}", name=name, is_dir=False, parent_fid=folder)
+                  for i, name in enumerate(names)]
+        cloud.children[folder] = videos
+        return cfg, cloud, videos, Layout("Movie", "2026", "movie")
+
+    def test_movie_multi_quality_preview_and_execution_agree(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.1080p.WEB-DL.mkv", "Movie.2160p.WEB-DL.DV.HDR.mkv",
+        ])
+        with patch("panbox.pipeline.cloud_by_name", return_value=cloud), patch(
+            "panbox.pipeline.TMDB", FakeTMDB
+        ):
+            preview = ingest_folder(cfg, "115", "/staging", tmdb_id=1,
+                                    media_type="movie", dry_run=True)
+            self.assertEqual(cloud.renamed, [])
+            self.assertEqual(cloud.moved, [])
+            result = ingest_folder(cfg, "115", "/staging", tmdb_id=1, media_type="movie")
+        self.assertEqual(preview.added, result.added)
+        self.assertEqual(result.added, [
+            "Movie (2026) - 1080p WEB-DL.mkv",
+            "Movie (2026) - 2160p WEB-DL DV HDR.mkv",
+        ])
+        self.assertTrue(all("part" not in n for n in result.added))
+
+    def test_movie_share_preview_uses_same_version_plan(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.1080p.mkv", "Movie.2160p.mkv",
+        ])
+        cloud.get_stoken = lambda *args: "test"
+        cloud.list_share_recursive = lambda *args: videos
+        sources = [v.name for v in videos]
+        with patch("panbox.pipeline.cloud_from_url", return_value=(cloud, None)), patch(
+            "panbox.pipeline.TMDB", FakeTMDB
+        ):
+            preview = ingest(cfg, "https://pan.baidu.com/s/test", tmdb_id=1,
+                             media_type="movie", dry_run=True)
+        result = _finalize_movie(cloud, cfg, cfg.baidu, layout, [(v, None) for v in videos])
+        self.assertEqual(preview.added, result.added)
+        self.assertEqual([r["source"] for r in preview.planned], sources)
+
+    def test_movie_missing_quality_is_added_but_existing_version_skipped(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.1080p.mkv", "Movie.2160p.mkv",
+        ])
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        cloud.children[target] = [RemoteFile("existing", "Movie (2026) - 1080p.mp4", False)]
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in videos])
+        self.assertEqual(result.added, ["Movie (2026) - 2160p.mkv"])
+        self.assertEqual(result.skipped_details[0]["reason"], "existing_movie_version")
+        self.assertEqual(cloud.renamed, [("v1", "Movie (2026) - 2160p.mkv")])
+        self.assertEqual(len(cloud.children[target]), 2)
+
+    def test_movie_rejected_policy_only_moves_duplicate_versions(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv", "Movie.2160p.mkv"])
+        cfg.policy.rejected_dir_movies = "/rejected"
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        cloud.children[target] = [RemoteFile("old", "Movie (2026) - 1080p.mkv", False)]
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in list(videos)])
+        self.assertEqual(result.added, ["Movie (2026) - 2160p.mkv"])
+        rejected = cloud.resolve_path("/rejected")
+        self.assertEqual([f.fid for f in cloud.children[rejected]], ["v0"])
+        self.assertEqual(result.skipped_details[0]["action"], "moved_to_rejected")
+
+    def test_movie_repeated_update_skips_both_existing_versions(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv", "Movie.2160p.mkv"])
+        original = list(videos)
+        _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in original])
+        copies = [replace(v, fid=v.fid + "copy") for v in original]
+        rows = _movie_plan(cloud, cfg, cfg.drive115, layout, copies)
+        self.assertEqual([r.get("reason") for r in rows], ["existing_movie_version"] * 2)
+
+    def test_movie_replace_only_replaces_matching_quality(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv"])
+        cfg.policy.on_movie_exists = "replace"
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        cloud.children[target] = [
+            RemoteFile("low", "Movie (2026) - 1080p.mp4", False),
+            RemoteFile("high", "Movie (2026) - 2160p.mkv", False),
+        ]
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in list(videos)])
+        self.assertEqual(result.planned[0]["action"], "replace")
+        self.assertEqual({f.fid for f in cloud.children[target]}, {"v0", "high"})
+
+    def test_movie_replace_move_failure_restores_existing_video(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv"])
+        cfg.policy.on_movie_exists = "replace"
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        old_name = "Movie (2026) - 1080p.mkv"
+        cloud.children[target] = [RemoteFile("old", old_name, False)]
+        cloud.move = lambda *args: (_ for _ in ()).throw(RuntimeError("rate limited"))
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in list(videos)])
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.added, [])
+        self.assertEqual(cloud.children[target][0].name, old_name)
+        self.assertIn("rate limited", result.message)
+
+    def test_movie_explicit_parts_preserve_source_numbers_and_order_independence(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.CD2.1080p.mkv", "Movie.CD1.1080p.mkv",
+        ])
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in videos])
+        self.assertEqual(result.added, [
+            "Movie (2026) - part2 - 1080p.mkv", "Movie (2026) - part1 - 1080p.mkv",
+        ])
+
+    def test_movie_same_quality_ambiguous_files_do_not_overwrite_or_get_parts(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.1080p-GroupA.mkv", "Movie.1080p-GroupB.mp4",
+        ])
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in videos])
+        self.assertEqual(result.status, "skipped")
+        self.assertEqual(result.added, [])
+        self.assertEqual({r["reason"] for r in result.skipped_details}, {"movie_target_conflict"})
+        self.assertEqual(cloud.moved, [])
+        self.assertEqual(cloud.renamed, [])
+
+    def test_movie_known_editions_are_distinct_versions(self):
+        cfg, cloud, videos, layout = self.movie_setup([
+            "Movie.1080p.Extended.mkv", "Movie.1080p.Theatrical.mkv",
+        ])
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in videos])
+        self.assertEqual(result.added, [
+            "Movie (2026) - Extended - 1080p.mkv", "Movie (2026) - Theatrical - 1080p.mkv",
+        ])
+
+    def test_movie_already_in_library_never_moves_or_deletes_itself(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie (2026) - 1080p.mkv"])
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        cloud.children[target] = videos
+        cfg.policy.on_movie_exists = "replace"
+        result = _finalize_movie(cloud, cfg, cfg.drive115, layout, [(v, None) for v in videos])
+        self.assertEqual(result.skipped_details[0]["reason"], "already_in_library")
+        self.assertEqual(cloud.children[target], videos)
+        self.assertEqual(cloud.moved, [])
+
+    def test_movie_unknown_quality_with_existing_library_requires_review(self):
+        cfg, cloud, videos, layout = self.movie_setup(["unknown.mkv"])
+        target = cloud.mkdir_p(layout.movie_dir(cfg.drive115.library_movies))
+        cloud.children[target] = [RemoteFile("existing", "Movie (2026) - 2160p.mkv", False)]
+        rows = _movie_plan(cloud, cfg, cfg.drive115, layout, videos)
+        self.assertEqual(rows[0]["reason"], "movie_version_unresolved")
+
+    def test_ingest_folder_rename_plan_reaches_cloud_when_final_name_is_identical(self):
+        cfg, cloud, videos, layout = self.movie_setup(["unnamed.mkv"])
+        with patch("panbox.pipeline.cloud_by_name", return_value=cloud), patch(
+            "panbox.pipeline.TMDB", FakeTMDB
+        ):
+            result = ingest_folder(cfg, "115", "/staging", tmdb_id=1, media_type="movie",
+                                   rename_plan={"unnamed.mkv": "Movie (2026) - 1080p.mkv"})
+        self.assertEqual(result.added, ["Movie (2026) - 1080p.mkv"])
+        self.assertIn(("v0", "Movie (2026) - 1080p.mkv"), cloud.renamed)
+
+    def test_partial_share_transfer_does_not_finalize_incomplete_movie(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv", "Movie.2160p.mkv"])
+        cloud.get_stoken = lambda *args: "test"
+        cloud.list_share_recursive = lambda *args: list(videos)
+        cloud.list_share = lambda *args: list(videos)
+        cloud.save_share = lambda *args: [videos[0].fid]
+        cloud.path_to_fid[cfg.baidu.staging_movies] = cloud.path_to_fid["/staging"]
+        with patch("panbox.pipeline.cloud_from_url", return_value=(cloud, None)), patch(
+            "panbox.pipeline.TMDB", FakeTMDB
+        ), patch("panbox.pipeline.time.time", side_effect=[0, 100]):
+            result = ingest(cfg, "https://pan.baidu.com/s/test", tmdb_id=1, media_type="movie")
+        self.assertEqual(result.status, "error")
+        self.assertIn("1/2", result.message)
+        self.assertEqual(cloud.moved, [])
+        self.assertEqual(cloud.renamed, [])
+
+    def test_movie_metadata_failure_is_reported_in_json(self):
+        cfg, cloud, videos, layout = self.movie_setup(["Movie.1080p.mkv"])
+        cfg.policy.write_metadata = True
+        with patch("panbox.pipeline.cloud_by_name", return_value=cloud), patch(
+            "panbox.pipeline.TMDB", FakeTMDB
+        ), patch("panbox.pipeline._write_show_metadata", side_effect=RuntimeError("rate limited")):
+            result = ingest_folder(cfg, "115", "/staging", tmdb_id=1, media_type="movie")
+        self.assertEqual(result.added, ["Movie (2026) - 1080p.mkv"])
+        self.assertEqual(result.metadata[0]["status"], "error")
+        self.assertEqual(result.metadata[0]["message"], "rate limited")
+
+    def test_tv_episode_metadata_failure_is_reported_in_json(self):
+        cfg = Config(tmdb=TMDBConfig(api_key="test"))
+        cloud = FakeCloud()
+        video = RemoteFile("v1", "Show.S01E01.mkv", False)
+        with patch("panbox.pipeline._write_episode_metadata", side_effect=RuntimeError("upload failed")):
+            result = _finalize_tv(cloud, cfg, cfg.drive115, Layout("Show", "2024", "tv"),
+                                  [(video, None)], 1, tmdb=FakeTMDB("test", "zh-CN"), tmdb_id=1)
+        self.assertEqual(result.added, ["Show - S01E01.mkv"])
+        self.assertEqual(result.metadata[0]["status"], "error")
+        self.assertEqual(result.metadata[0]["message"], "upload failed")
+
+    def test_variety_tmdb_failure_is_not_reported_as_unmatched_resource(self):
+        cfg = Config(tmdb=TMDBConfig(api_key="test"))
+        cloud = FakeCloud()
+        tmdb = SimpleNamespace(tv_season=lambda *args: (_ for _ in ()).throw(RuntimeError("timeout")))
+        result = _finalize_tv(cloud, cfg, cfg.drive115, Layout("Show", "2024", "tv"),
+                              [(RemoteFile("v1", "Show.S01E01.mkv", False), None)],
+                              1, tmdb=tmdb, tmdb_id=1, variety=True)
+        self.assertEqual(result.status, "error")
+        self.assertIn("timeout", result.message)
+        self.assertEqual(result.skipped_details, [])
+        self.assertEqual(cloud.moved, [])
+
     def test_ensure_staging_season_match_replaces_chinese_season_name(self) -> None:
         cloud = RenameOnlyCloud()
 

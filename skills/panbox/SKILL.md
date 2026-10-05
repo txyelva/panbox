@@ -185,6 +185,16 @@ Scary.Movie.6.2026.2160p.iT.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265.mkv
 
 会保留的主要是分辨率、来源类型、音频编码/声道/Atmos、DV/HDR/SDR/HLG、视频编码和 bit depth。不要把 dry-run 返回的长目标名手动简化成只有标题和年份;那会丢掉用户关心的媒体信息。也不要自行追加发行组、论坛名、站点名等低置信度信息。
 
+### 电影多画质与分段
+
+- 同一电影可以同时入库多个画质版本,例如 `片名 (2026) - 1080p WEB-DL.mkv` 和 `片名 (2026) - 2160p WEB-DL DV HDR.mkv`。
+- 文件多于一个不代表分段。只有源文件明确带 `part1/CD1/disc1/disk1` 等标记才保留对应 `part` 号,不会按文件顺序编造 part1/part2。
+- 可识别的 Extended、Directors Cut、Theatrical、IMAX、Unrated 版本信息也会保留。
+- `on_movie_exists: skip` 按版本判断:库里已有 1080p 不阻止新增 2160p。`replace` 只替换同版本,不会删除其他画质。
+- 分享入库、已存文件夹入库和 dry-run 共用电影版本计划。读取 `planned` 中的 `source/target/action/reason`;`action` 为 `add/replace/skip`。
+- `existing_movie_version` 表示同版本已在库里;`already_in_library` 表示源文件已在目标目录;`movie_target_conflict` 表示多个源文件无法区分且生成同一版本名;`movie_version_unresolved` 表示库里已有视频但新文件无可识别的版本信息。后两项应展示源文件和原因,向用户核实版本信息,不能伪造画质标签或 part 号。
+- 本地仓库修复不代表远程 OpenClaw/Hermes 的 CLI 已升级。远程仍输出按数量添加 part 时,核对其实际使用的安装路径和提交版本,更新 CLI 和 skill 后重新 dry-run。panbox 是用户自有开源项目,不要称为无法修复的第三方工具,也不要推荐绕过正式命令的脚本。
+
 ## 已入库目录补刮削
 
 `scrape-folder` 只处理元数据,不移动视频。适用场景:
@@ -375,6 +385,10 @@ panbox scrape-folder "<目录路径>" --cloud <quark|ali|115|baidu> --tmdb-id <i
 - `invalid_episode`: 集数字段异常。
 - `variety_unmatched`: 综艺严格模式下未匹配到 TMDB 正集。
 - `movie_exists`: 电影目录已有视频,按策略跳过。
+- `existing_movie_version`: 电影同版本已存在,其他画质可以正常新增。
+- `already_in_library`: 电影源文件已在目标目录,无需重复移动。
+- `movie_target_conflict`: 多个电影文件生成同一版本名,需确认版本信息。
+- `movie_version_unresolved`: 电影缺少版本信息,无法判断是否与已有版本重复。
 
 如果没有 `skipped_details`,只能说“工具未返回跳过原因”,不能自行推断“命名不规范”或“资源有问题”。
 
@@ -411,6 +425,7 @@ panbox ingest <URL> --hint "<同样的 hint>" --yes --json
 
 如果 `added` 是空但 `metadata` 有 `created` 或 `would_create`,说明本轮是在补刮削,不要误报“什么都没做”。如果 `added` 是空且 `status=skipped`、`metadata` 也为空 → 说明库里已经有完整版且没有触发补元数据,如实告知。
 如果跳过项的 `reason=existing_episode`,要说“库里已有对应集数”,不要说“命名不规范”。
+电影 `planned.action=replace` 也会计入 `added`,报告时应区分“新增版本”和“替换版本”。`metadata.status=error` 必须报告为元数据失败,不能称为全部刮削成功。转存结果提示视频数量不完整时,按 `message/path` 等待并使用 `ingest-folder` 继续,不要从部分已到达文件推断整批成功。
 
 ## 各云盘注意事项
 

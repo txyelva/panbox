@@ -12,6 +12,7 @@ from .clouds.base import Cloud, RemoteFile
 from .config import Config
 from .library import (
     Layout,
+    movie_part,
     find_season_folder,
     parse_season_from_name,
     scan_existing_episodes,
@@ -647,14 +648,8 @@ def ingest(
                 layout, [(f, None) for f in share_videos], season_hint
             )
         elif chosen.media_type == "movie":
-            planned = [
-                layout.movie_filename(
-                    f.ext,
-                    part=(i + 1) if len(share_videos) > 1 else None,
-                    source_name=f.name,
-                )
-                for i, f in enumerate(share_videos)
-            ]
+            plan_rows = _movie_plan(qc, cfg, cloud_cfg, layout, share_videos)
+            planned, skipped_names, skipped_details = _movie_plan_results(plan_rows)
         return IngestResult(
             status="ok",
             type=chosen.media_type,
@@ -762,6 +757,19 @@ def ingest(
             status="error",
             message="转存后未在 staging 找到视频",
         )
+    if len(staged_videos) < expected_video_count:
+        return IngestResult(
+            status="error",
+            type=chosen.media_type,
+            tmdb_id=chosen.id,
+            title=chosen.title,
+            year=chosen.year,
+            path=staging_path,
+            message=(
+                f"转存尚未完成: staging 找到 {len(staged_videos)}/{expected_video_count} 个视频;"
+                "未执行落库,请等待转存完成后用 ingest-folder 继续"
+            ),
+        )
     if rename_rules:
         staged_videos, renamed_rows = _apply_rename_rules(
             qc, staged_videos, rename_rules, dry_run=False,
@@ -792,6 +800,10 @@ def ingest(
             )
         except Exception as e:
             # 元数据写入失败不影响主流程
+            result.metadata.append({
+                "kind": "show_metadata", "path": result.path,
+                "status": "error", "message": str(e),
+            })
             if result.message:
                 result.message += f" | 元数据失败: {e}"
             else:
@@ -975,14 +987,8 @@ def ingest_folder(
         skipped: list[str] = []
         skipped_details: list[dict] = []
         if chosen.media_type == "movie":
-            added = [
-                layout.movie_filename(
-                    v.ext,
-                    part=(i + 1) if len(videos) > 1 else None,
-                    source_name=v.name,
-                )
-                for i, v in enumerate(videos)
-            ]
+            planned = _movie_plan(qc, cfg, cloud_cfg, layout, videos)
+            added, skipped, skipped_details = _movie_plan_results(planned)
         elif variety_matches and season_hint is not None:
             for m in variety_matches:
                 target = layout.tv_filename(
@@ -1029,6 +1035,11 @@ def ingest_folder(
             ),
         )
 
+    if rename_rules:
+        staged_videos, renamed_rows = _apply_rename_rules(
+            qc, original_staged_videos, rename_rules, dry_run=False,
+        )
+
     if chosen.media_type == "movie":
         result = _finalize_movie(qc, cfg, cloud_cfg, layout, staged_videos)
     else:
@@ -1051,6 +1062,10 @@ def ingest_folder(
                 )
             )
         except Exception as e:
+            result.metadata.append({
+                "kind": "show_metadata", "path": result.path,
+                "status": "error", "message": str(e),
+            })
             result.message = f"{result.message} | 元数据失败: {e}" if result.message else f"元数据失败: {e}"
     return result
 
@@ -1252,8 +1267,13 @@ def scrape_folder(
             episodes = build_variety_episodes(season_details)
             matches = match_variety_files(videos, episodes)
             variety_by_fid = {m.file.fid: m.episode.number for m in matches}
-        except Exception:
-            variety_by_fid = {}
+        except Exception as e:
+            return IngestResult(
+                status="error", type="tv", title=layout.title, year=layout.year,
+                tmdb_id=chosen.id, path=root_path, metadata=metadata_rows,
+                renamed=renamed_rows,
+                message=f"读取或匹配综艺 TMDB 集数失败:{e};未继续写入单集元数据",
+            )
 
     existing_cache: dict[str, dict[str, RemoteFile]] = {}
     for sv in scrape_videos:
@@ -1572,11 +1592,9 @@ def _write_episode_metadata(
 
 
 def _cleanup_empty(qc: Cloud, staging_fid: str, top_fids: set[str]) -> None:
-    """删掉 staging 里本次转存顶层条目中已空的文件夹。只动本次产物。
-
-    对 115/百度等 save_share 不返回新 fid 的云盘,top_fids 为空,此时清理
-    staging 下所有空文件夹(中转站通常安全)。
-    """
+    """Only remove proven-empty folders belonging to this transfer."""
+    if not top_fids:
+        return
     try:
         children = qc.list_dir(staging_fid)
     except Exception:
@@ -1585,10 +1603,13 @@ def _cleanup_empty(qc: Cloud, staging_fid: str, top_fids: set[str]) -> None:
     for c in children:
         if not c.is_dir:
             continue
-        if top_fids and c.fid not in top_fids:
+        if c.fid not in top_fids:
             continue
-        remaining = qc.list_dir_recursive(c.fid)
-        if not any(f.is_video for f in remaining):
+        try:
+            remaining = qc.list_dir_recursive(c.fid)
+        except Exception:
+            continue
+        if not any(not f.is_dir for f in remaining):
             to_delete.append(c.fid)
     if to_delete:
         try:
@@ -1650,6 +1671,61 @@ def _ensure_staging_season_match(
             pass  # 重命名失败不影响主流程
 
 
+def _movie_plan(
+    qc: Cloud,
+    cfg: Config,
+    cloud_cfg: Any,
+    layout: Layout,
+    videos: list[RemoteFile],
+) -> list[dict]:
+    target_dir = layout.movie_dir(cloud_cfg.library_movies)
+    target_fid = qc.resolve_path(target_dir)
+    existing = [f for f in qc.list_dir(target_fid) if f.is_video] if target_fid else []
+    rows = []
+    for v in videos:
+        target = layout.movie_filename(v.ext, part=movie_part(v.name), source_name=v.name)
+        # Compare the canonical version name without the container extension.
+        version = target.rsplit(".", 1)[0].casefold()
+        matches = [
+            f for f in existing
+            if layout.movie_filename(f.ext, part=movie_part(f.name), source_name=f.name)
+            .rsplit(".", 1)[0].casefold() == version
+        ]
+        row = {"fid": v.fid, "source": v.name, "target": target, "action": "add"}
+        if any(f.fid == v.fid for f in existing):
+            row.update(action="skip", reason="already_in_library")
+        elif matches:
+            if cfg.policy.on_movie_exists == "replace":
+                row.update(action="replace", replace_fids=[f.fid for f in matches])
+            else:
+                row.update(action="skip", reason="existing_movie_version")
+        elif existing and target == layout.movie_filename(v.ext):
+            row.update(action="skip", reason="movie_version_unresolved")
+        rows.append(row)
+
+    # Never turn indistinguishable releases into fake movie segments.
+    counts: dict[str, int] = {}
+    for row in rows:
+        key = row["target"].rsplit(".", 1)[0].casefold()
+        counts[key] = counts.get(key, 0) + 1
+    for row in rows:
+        key = row["target"].rsplit(".", 1)[0].casefold()
+        if counts[key] > 1 and row["action"] != "skip":
+            row.update(action="skip", reason="movie_target_conflict")
+    return rows
+
+
+def _movie_plan_results(rows: list[dict]) -> tuple[list[str], list[str], list[dict]]:
+    return (
+        [r["target"] for r in rows if r["action"] != "skip"],
+        [r["source"] for r in rows if r["action"] == "skip"],
+        [
+            _skip_detail(r["source"], r["reason"], target=r["target"], action="skipped")
+            for r in rows if r["action"] == "skip"
+        ],
+    )
+
+
 def _finalize_movie(
     qc: Cloud,
     cfg: Config,
@@ -1659,54 +1735,76 @@ def _finalize_movie(
 ) -> IngestResult:
     videos: list[RemoteFile] = [v for v, _ in staged]
     target_dir = layout.movie_dir(cloud_cfg.library_movies)
-    target_fid = qc.mkdir_p(target_dir)
-    existing = qc.list_dir(target_fid)
-    already_has_video = any(f.is_video for f in existing)
-
-    if already_has_video and cfg.policy.on_movie_exists == "skip":
-        # 把 staged 挪去 rejected
-        if cfg.policy.rejected_dir_movies:
-            rej_fid = qc.mkdir_p(cfg.policy.rejected_dir_movies)
-            qc.move([v.fid for v in videos], rej_fid)
-        skipped_details = [
-            _skip_detail(
-                v.name,
-                "movie_exists",
-                target_dir=target_dir,
-                action="moved_to_rejected" if cfg.policy.rejected_dir_movies else "skipped",
-            )
-            for v in videos
-        ]
-        return IngestResult(
-            status="skipped",
-            type="movie",
-            title=layout.title,
-            year=layout.year,
-            path=target_dir,
-            skipped=[v.name for v in videos],
-            skipped_details=skipped_details,
-            message="库里已有,按策略跳过",
-        )
-
+    rows = _movie_plan(qc, cfg, cloud_cfg, layout, videos)
+    _, skipped, skipped_details = _movie_plan_results(rows)
+    actionable = [r for r in rows if r["action"] != "skip"]
+    target_fid = qc.mkdir_p(target_dir) if actionable else None
     added_names: list[str] = []
-    for i, v in enumerate(videos):
-        new_name = layout.movie_filename(
-            v.ext,
-            part=(i + 1) if len(videos) > 1 else None,
-            source_name=v.name,
-        )
-        if new_name != v.name:
-            qc.rename(v.fid, new_name)
-        added_names.append(new_name)
-    qc.move([v.fid for v in videos], target_fid)
+    for row in actionable:
+        v = next(v for v in videos if v.fid == row["fid"])
+        new_name = row["target"]
+        backups: list[RemoteFile] = []
+        moved = False
+        try:
+            if new_name != v.name:
+                qc.rename(v.fid, new_name)
+            if row["action"] == "replace":
+                old_files = {f.fid: f for f in qc.list_dir(target_fid)}
+                for fid in row["replace_fids"]:
+                    old = old_files[fid]
+                    qc.rename(fid, f"{old.name}.panbox-backup-{fid}")
+                    backups.append(old)
+            if v.parent_fid != target_fid:
+                qc.move([v.fid], target_fid)
+            moved = True
+            added_names.append(new_name)
+            if backups:
+                qc.delete([f.fid for f in backups])
+        except Exception as e:
+            recovery_errors = []
+            if not moved:
+                for old in backups:
+                    try:
+                        qc.rename(old.fid, old.name)
+                    except Exception as restore_error:
+                        recovery_errors.append(f"{old.fid}:{restore_error}")
+            message = f"电影文件操作失败:{v.name}: {e}"
+            if moved and backups:
+                message += ";新版本已入库,旧版本备份未清理"
+            if recovery_errors:
+                message += ";旧版本恢复失败:" + ";".join(recovery_errors)
+            return IngestResult(
+                status="error", type="movie", title=layout.title, year=layout.year,
+                path=target_dir, added=added_names, skipped=skipped,
+                skipped_details=skipped_details, planned=rows, message=message,
+            )
+
+    duplicate_fids = [r["fid"] for r in rows if r.get("reason") == "existing_movie_version"]
+    if duplicate_fids and cfg.policy.rejected_dir_movies:
+        try:
+            rejected_fid = qc.mkdir_p(cfg.policy.rejected_dir_movies)
+            qc.move(duplicate_fids, rejected_fid)
+            for detail in skipped_details:
+                if detail["reason"] == "existing_movie_version":
+                    detail["action"] = "moved_to_rejected"
+        except Exception as e:
+            return IngestResult(
+                status="error", type="movie", title=layout.title, year=layout.year,
+                path=target_dir, added=added_names, skipped=skipped,
+                skipped_details=skipped_details, planned=rows,
+                message=f"重复电影版本移动到 rejected 失败:{e}",
+            )
 
     return IngestResult(
-        status="ok",
+        status="ok" if added_names else "skipped",
         type="movie",
         title=layout.title,
         year=layout.year,
         path=target_dir,
         added=added_names,
+        skipped=skipped,
+        skipped_details=skipped_details,
+        planned=rows,
     )
 
 
@@ -1735,8 +1833,11 @@ def _finalize_tv(
             episodes = build_variety_episodes(season_details)
             matches = match_variety_files([v for v, _ in staged], episodes)
             variety_by_fid = {m.file.fid: m.episode.number for m in matches}
-        except Exception:
-            variety_by_fid = {}
+        except Exception as e:
+            return IngestResult(
+                status="error", type="tv", title=layout.title, year=layout.year,
+                message=f"读取或匹配综艺 TMDB 集数失败:{e};未执行落库",
+            )
 
     for v, folder_season in staged:
         if variety:
@@ -1863,8 +1964,14 @@ def _finalize_tv(
                             parent_path=season_dir,
                         )
                     )
-                except Exception:
-                    pass
+                except Exception as e:
+                    metadata_rows.append({
+                        "kind": "episode_metadata",
+                        "name": new_name,
+                        "path": f"{season_dir}/{new_name}",
+                        "status": "error",
+                        "message": str(e),
+                    })
 
     return IngestResult(
         status="ok",

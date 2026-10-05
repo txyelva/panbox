@@ -15,6 +15,27 @@ _SXEX_RE = re.compile(r"[sS](\d{1,2})[\s._\-]*[eE](\d{1,3})")
 # 备用:1x02 / 01x002
 _NXN_RE = re.compile(r"(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)")
 
+_MOVIE_PART_RE = re.compile(
+    r"(?:^|[\s._\-])(?:part|cd|disc|disk)[\s._\-]*(\d{1,2})(?=$|[\s._\-])",
+    re.I,
+)
+
+
+def movie_part(name: str) -> Optional[int]:
+    match = _MOVIE_PART_RE.search(name.rsplit(".", 1)[0])
+    return int(match.group(1)) if match else None
+
+
+def movie_edition(name: str) -> str:
+    editions = [
+        (r"\bDirector'?s[\s._-]+Cut\b|导演剪辑版", "Directors Cut"),
+        (r"\bExtended(?:[\s._-]+Cut)?\b|加长版", "Extended"),
+        (r"\bTheatrical(?:[\s._-]+Cut)?\b|院线版", "Theatrical"),
+        (r"\bIMAX\b", "IMAX"),
+        (r"\bUnrated\b|未分级版", "Unrated"),
+    ]
+    return " ".join(label for pattern, label in editions if re.search(pattern, name, re.I))
+
 # 父目录 → season 推断
 _SEASON_FOLDER_RES = [
     re.compile(r"[sS](\d{1,2})(?!\d)"),                     # S01 / s1
@@ -88,6 +109,9 @@ class Layout:
         name = self.folder_name
         if part:
             name = f"{name} - part{part}"
+        edition = movie_edition(source_name or "")
+        if edition:
+            name = f"{name} - {edition}"
         name = f"{name}{media_suffix(source_name)}"
         return f"{name}.{ext}"
 
