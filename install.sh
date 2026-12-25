@@ -89,14 +89,14 @@ fi
 # ── 6. 安装 Skill(检测已安装的 Agent) ────────────────────────────────────────
 echo ""
 echo "安装 Agent Skill..."
-SKILL_SRC="$INSTALL_DIR/skills/panbox/SKILL.md"
+SKILL_SRC="$INSTALL_DIR/skills/panbox"
 INSTALLED_AGENTS=()
 
 install_skill() {
     local agent_name="$1"
     local skill_dir="$2"
     mkdir -p "$skill_dir"
-    cp "$SKILL_SRC" "$skill_dir/SKILL.md"
+    cp -R "$SKILL_SRC/." "$skill_dir/"
     ok "Skill 已安装 → $agent_name ($skill_dir)"
     INSTALLED_AGENTS+=("$agent_name")
 }
@@ -112,9 +112,9 @@ install_skill() {
 
 if [ ${#INSTALLED_AGENTS[@]} -eq 0 ]; then
     warn "未检测到已安装的 Agent。手动安装 Skill:"
-    echo "  Claude Code : mkdir -p ~/.claude/skills/panbox && cp $SKILL_SRC ~/.claude/skills/panbox/"
-    echo "  OpenClaw    : mkdir -p ~/.openclaw/skills/panbox && cp $SKILL_SRC ~/.openclaw/skills/panbox/"
-    echo "  Hermes      : mkdir -p ~/.hermes/skills/panbox && cp $SKILL_SRC ~/.hermes/skills/panbox/"
+    echo "  Claude Code : mkdir -p ~/.claude/skills/panbox && cp -R \"$SKILL_SRC/.\" ~/.claude/skills/panbox/"
+    echo "  OpenClaw    : mkdir -p ~/.openclaw/skills/panbox && cp -R \"$SKILL_SRC/.\" ~/.openclaw/skills/panbox/"
+    echo "  Hermes      : mkdir -p ~/.hermes/skills/panbox && cp -R \"$SKILL_SRC/.\" ~/.hermes/skills/panbox/"
 fi
 
 # ── 7. 完成 ───────────────────────────────────────────────────────────────────

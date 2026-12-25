@@ -30,7 +30,7 @@ panbox 由两部分组成，缺一不可：
        ~/.config/panbox/config.yaml（本地凭据，永不上传）
 ```
 
-**Skill 文件是纯文本提示词**，告诉 Agent 在什么时候调用哪条命令、如何解析结果。  
+**Skill 目录**包含入口、按需查阅的参考文档和可选的只读验盘工具。
 **panbox CLI 是实际执行者**，负责所有网络请求和文件操作。
 
 > 因此，仅复制 Skill 文件是不够的——本机必须安装 panbox CLI 并填好配置，Skill 才能工作。
@@ -374,7 +374,7 @@ panbox config path
 ```bash
 # 示例（Claude Code）
 mkdir -p ~/.claude/skills/panbox
-cp skills/panbox/SKILL.md ~/.claude/skills/panbox/SKILL.md
+cp -R skills/panbox/. ~/.claude/skills/panbox/
 ```
 
 安装后，在任意支持的 Agent 里直接丢链接即可：
@@ -385,7 +385,7 @@ https://pan.quark.cn/s/abc 凡人修仙传 第二季 4K
 
 Agent 会自动走 dry-run → 展示识别结果 → 确认后入库的完整流程。
 
-**兼容性说明**：Skill 文件本质是给 LLM 看的提示词，任何支持 Bash 工具调用的 Agent 均可使用，不限于上表列出的几款。
+请复制完整的 [Panbox skill](skills/panbox/SKILL.md) 目录。以实际安装的 `panbox --help` 为准，基础入库不依赖 MoviePilot。独立验盘脚本需要提供 `panbox.final115` 和 `panbox.outbox` 的扩展版，安装 skill 不会为 CLI 添加这些模块。
 
 ---
 
